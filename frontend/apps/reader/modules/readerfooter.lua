@@ -353,6 +353,8 @@ footerTextGeneratorMap = {
         if symbol_type == "icons" or symbol_type == "compact_items" then
             if NetworkMgr:isWifiOn() then
                 return symbol_prefix.icons.wifi_status
+            elseif NetworkMgr.pending_connection then
+                return symbol_prefix.icons.wifi_status
             else
                 if footer.settings.all_at_once and footer.settings.hide_empty_generators then
                     return ""
@@ -364,6 +366,8 @@ footerTextGeneratorMap = {
             local prefix = symbol_prefix[symbol_type].wifi_status
             if NetworkMgr:isWifiOn() then
                 return T(_("%1 On"), prefix)
+            elseif NetworkMgr.pending_connection then
+                return T(_("%1 …"), prefix)
             else
                 if footer.settings.all_at_once and footer.settings.hide_empty_generators then
                     return ""
@@ -2680,6 +2684,12 @@ function ReaderFooter:onNetworkConnected()
     end
 end
 ReaderFooter.onNetworkDisconnected = ReaderFooter.onNetworkConnected
+
+function ReaderFooter:onNetworkConnecting()
+    if self.settings.wifi_status then
+        self:maybeUpdateFooter()
+    end
+end
 
 function ReaderFooter:onSwapPageTurnButtons()
     if self.settings.page_turning_inverted then

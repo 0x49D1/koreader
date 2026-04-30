@@ -6,6 +6,7 @@ local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local LuaSettings = require("luasettings")
 local MultiConfirmBox = require("ui/widget/multiconfirmbox")
+local Notification = require("ui/widget/notification")
 local UIManager = require("ui/uimanager")
 local ffi = require("ffi")
 local ffiutil = require("ffi/util")
@@ -83,6 +84,8 @@ function NetworkMgr:connectivityCheck(iter, callback, widget)
         if widget then
             UIManager:close(widget)
             UIManager:show(InfoMessage:new{ text = _("Error connecting to the network") })
+        elseif G_reader_settings:isTrue("background_wifi_connect") then
+            Notification:notify(_("Error connecting to the network"), Notification.SOURCE_ALWAYS_SHOW)
         end
         return
     end
@@ -395,17 +398,22 @@ function NetworkMgr:disableWifi(cb, interactive)
 end
 
 function NetworkMgr:toggleWifiOn(complete_callback, long_press, interactive)
-    local toggle_im = InfoMessage:new{
-        text = _("Turning on Wi-Fi…"),
-    }
-    UIManager:show(toggle_im)
-    UIManager:forceRePaint()
+    local toggle_im
+    if not G_reader_settings:isTrue("background_wifi_connect") then
+        toggle_im = InfoMessage:new{
+            text = _("Turning on Wi-Fi…"),
+        }
+        UIManager:show(toggle_im)
+        UIManager:forceRePaint()
+    end
 
     self.wifi_toggle_long_press = long_press
 
     self:enableWifi(complete_callback, interactive)
 
-    UIManager:close(toggle_im)
+    if toggle_im then
+        UIManager:close(toggle_im)
+    end
 end
 
 function NetworkMgr:toggleWifiOff(complete_callback, interactive)
@@ -488,6 +496,31 @@ function NetworkMgr:turnOnWifiAndWaitForConnection(callback)
             callback()
         end
         return
+    end
+
+    if G_reader_settings:isTrue("background_wifi_connect") then
+        -- Non-blocking: connectivity check runs in background, no modal kept alive
+        local bg_callback = function()
+            Notification:notify(_("Connected to Wi-Fi"), Notification.SOURCE_ALWAYS_SHOW)
+            if callback then callback() end
+        end
+        local connectivity_cb = function()
+            if self.pending_connectivity_check then
+                self:unscheduleConnectivityCheck()
+            end
+            self:scheduleConnectivityCheck(bg_callback)
+        end
+        local status = self:requestToTurnOnWifi(connectivity_cb)
+        if status == false then
+            logger.warn("NetworkMgr:turnOnWifiAndWaitForConnection: Connection failed!")
+            self:_abortWifiConnection()
+            return false
+        elseif status == EBUSY then
+            logger.warn("NetworkMgr:turnOnWifiAndWaitForConnection: A previous connection attempt is still ongoing!")
+            return
+        end
+        Notification:notify(_("Connecting to Wi-Fi in the background…"), Notification.SOURCE_ALWAYS_SHOW)
+        return  -- no blocking widget; connectivity check runs via scheduleIn
     end
 
     local info = InfoMessage:new{ text = _("Connecting to Wi-Fi…") }
@@ -1025,6 +1058,15 @@ function NetworkMgr:getAfterWifiActionMenuTable()
     }
 end
 
+function NetworkMgr:getBackgroundWifiMenuTable()
+    return {
+        text = _("Connect to Wi-Fi in the background"),
+        help_text = _([[When enabled, Wi-Fi connection attempts will not interrupt reading with a blocking dialog. A brief notification will appear when connecting, and again when the connection succeeds or fails.]]),
+        checked_func = function() return G_reader_settings:isTrue("background_wifi_connect") end,
+        callback = function() G_reader_settings:flipNilOrFalse("background_wifi_connect") end,
+    }
+end
+
 function NetworkMgr:getDismissScanMenuTable()
     return {
         text = _("Dismiss Wi-Fi scan popup after connection"),
@@ -1056,16 +1098,24 @@ function NetworkMgr:getMenuTable(common_settings)
     if Device:hasWifiToggle() then
         common_settings.network_before_wifi_action = self:getBeforeWifiActionMenuTable()
         common_settings.network_after_wifi_action = self:getAfterWifiActionMenuTable()
+        common_settings.network_background_wifi = self:getBackgroundWifiMenuTable()
     end
 end
 
 function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
-    local info = InfoMessage:new{text = _("Scanning for networks…")}
-    UIManager:show(info)
-    UIManager:forceRePaint()
+    -- In background mode (non-interactive + setting enabled), we skip blocking UI and the
+    -- synchronous busy-wait loop, relying on connectivityCheck's async polling instead.
+    local background = not interactive and G_reader_settings:isTrue("background_wifi_connect")
+
+    local info
+    if not background then
+        info = InfoMessage:new{text = _("Scanning for networks…")}
+        UIManager:show(info)
+        UIManager:forceRePaint()
+    end
 
     local network_list, err = self:getNetworkList()
-    UIManager:close(info)
+    if info then UIManager:close(info) end
     if network_list == nil then
         UIManager:show(InfoMessage:new{text = err})
         return false
@@ -1133,7 +1183,9 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
     -- This happens when we break too early from re-scans triggered by wpa_supplicant itself,
     -- which shouldn't really ever happen since https://github.com/koreader/lj-wpaclient/pull/11
     -- c.f., WpaClient:scanThenGetResults in lj-wpaclient for more details.
-    if Device:hasWifiManager() and not success and not ssid then
+    -- NOTE: In background mode we skip this synchronous busy-wait entirely; connectivityCheck's
+    --       async 250ms polling covers the same ground without freezing the UI for up to 15s.
+    if not background and Device:hasWifiManager() and not success and not ssid then
         -- Don't bother if wpa_supplicant doesn't actually have any configured networks...
         local configured_networks = self:getConfiguredNetworks()
         local has_preferred_networks = configured_networks and #configured_networks > 0
@@ -1165,22 +1217,26 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
         if complete_callback then
             complete_callback()
         end
-        -- NOTE: On Kindle, we don't have an explicit obtainIP implementation,
-        --       and authenticateNetwork is async,
-        --       so we don't *actually* have a full connection yet,
-        --       we've just *started* connecting to the requested network...
-        UIManager:show(InfoMessage:new{
-            tag = "NetworkMgr", -- for crazy KOSync purposes
-            text = T(_(Device:isKindle() and "Connecting to network %1…" or "Connected to network %1"), BD.wrap(util.fixUtf8(ssid, "�"))),
-            timeout = 3,
-        })
         logger.dbg("NetworkMgr: Connected to network", util.fixUtf8(ssid, "�"))
+        if not background then
+            -- NOTE: On Kindle, we don't have an explicit obtainIP implementation,
+            --       and authenticateNetwork is async,
+            --       so we don't *actually* have a full connection yet,
+            --       we've just *started* connecting to the requested network...
+            UIManager:show(InfoMessage:new{
+                tag = "NetworkMgr", -- for crazy KOSync purposes
+                text = T(_(Device:isKindle() and "Connecting to network %1…" or "Connected to network %1"), BD.wrap(util.fixUtf8(ssid, "�"))),
+                timeout = 3,
+            })
+        end
     else
-        UIManager:show(InfoMessage:new{
-            text = err_msg,
-            timeout = 3,
-        })
         logger.dbg("NetworkMgr: Failed to connect:", err_msg, "; last attempt on ssid:", ssid and util.fixUtf8(ssid, "�") or "<none>")
+        if not background then
+            UIManager:show(InfoMessage:new{
+                text = err_msg,
+                timeout = 3,
+            })
+        end
     end
 
     if not success then
@@ -1192,6 +1248,16 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
                 network_list = network_list,
                 connect_callback = complete_callback,
             })
+        elseif background then
+            -- wpa_supplicant may still connect on its own (e.g., via its global config) even though
+            -- the scan didn't find a confirmed connection yet.  Hand off to connectivityCheck's async
+            -- polling rather than aborting WiFi immediately.
+            if complete_callback then
+                complete_callback()
+            end
+            self.wifi_toggle_long_press = nil
+            -- Return nil (not false) so enableWifi does not trigger _abortWifiConnection.
+            return nil
         else
             -- Let enableWifi tear it all down when we're non-interactive
             success = false
