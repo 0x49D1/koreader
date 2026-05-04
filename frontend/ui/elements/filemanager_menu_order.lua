@@ -89,6 +89,7 @@ local order = {
         "network_info",
         "network_before_wifi_action",
         "network_after_wifi_action",
+        "network_background_wifi",
         "network_dismiss_scan",
         "----------------------------",
         "ssh",

@@ -186,6 +186,8 @@ function NetworkMgr:authenticateNetwork(network) end
 function NetworkMgr:disconnectNetwork(network) end
 -- NOTE: This is currently only called on hasWifiManager platforms!
 function NetworkMgr:obtainIP() end
+-- Non-blocking variant: platforms that need async DHCP (e.g., Kobo) override this.
+function NetworkMgr:obtainIPAsync() self:obtainIP() end
 function NetworkMgr:releaseIP() end
 -- This function should call both turnOnWifi() and obtainIP() in a non-blocking manner.
 function NetworkMgr:restoreWifiAsync() end
@@ -1102,20 +1104,84 @@ function NetworkMgr:getMenuTable(common_settings)
     end
 end
 
-function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
-    -- In background mode (non-interactive + setting enabled), we skip blocking UI and the
-    -- synchronous busy-wait loop, relying on connectivityCheck's async polling instead.
-    local background = not interactive and G_reader_settings:isTrue("background_wifi_connect")
+-- Called when the background Wi-Fi connect setting is enabled and a connection is needed.
+-- Issues an async scan so the UI is never stalled, then decides what to do with results.
+function NetworkMgr:_startBackgroundScanAndConnect(complete_callback)
+    local function on_scan_results(network_list, scan_err)
+        if network_list == nil then
+            Notification:notify(scan_err, Notification.SOURCE_ALWAYS_SHOW)
+            self:_abortWifiConnection()
+            return
+        end
 
-    local info
-    if not background then
-        info = InfoMessage:new{text = _("Scanning for networks…")}
-        UIManager:show(info)
-        UIManager:forceRePaint()
+        if #network_list == 0 then
+            Notification:notify(_("No Wi-Fi networks found"), Notification.SOURCE_ALWAYS_SHOW)
+            self:_abortWifiConnection()
+            return
+        end
+
+        table.sort(network_list,
+            function(l, r) return l.signal_quality > r.signal_quality end)
+
+        -- First pass: wpa_supplicant may have auto-connected via its global config
+        for _, network in ipairs(network_list) do
+            if network.connected then
+                logger.dbg("NetworkMgr: Background scan: already connected to",
+                    util.fixUtf8(network.ssid, "?"))
+                self:obtainIP()
+                if complete_callback then complete_callback() end
+                return
+            end
+        end
+
+        -- Second pass: start async auth for the highest-quality saved network
+        for _, network in ipairs(network_list) do
+            if network.password then
+                logger.dbg("NetworkMgr: Background auth starting for preferred network",
+                    util.fixUtf8(network.ssid, "?"))
+                local ok, err_msg = self:startAsyncAuthenticateNetwork(network)
+                if ok then
+                    -- Auth config issued; run DHCP in background so the connectivity
+                    -- check can detect the resulting IP without blocking the UI thread.
+                    self:obtainIPAsync()
+                    if complete_callback then complete_callback() end
+                    return
+                end
+                logger.dbg("NetworkMgr: Background auth config failed:", err_msg)
+                -- Try next preferred network
+            end
+        end
+
+        -- Visible networks exist but none are saved — show the selector so the user can pick
+        UIManager:show(require("ui/widget/networksetting"):new{
+            network_list = network_list,
+            connect_callback = complete_callback,
+        })
     end
 
+    if self.startAsyncNetworkScan then
+        self:startAsyncNetworkScan(on_scan_results)
+    else
+        -- Platform doesn't support async scan (non-wpa_supplicant backend);
+        -- do it synchronously but still skip the blocking UI and 15s busy-wait.
+        local list, err = self:getNetworkList()
+        on_scan_results(list, err)
+    end
+end
+
+function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
+    -- Background mode: delegate entirely to the async path so the UI is never stalled.
+    if not interactive and G_reader_settings:isTrue("background_wifi_connect") then
+        self:_startBackgroundScanAndConnect(complete_callback)
+        return nil
+    end
+
+    local info = InfoMessage:new{text = _("Scanning for networks\xe2\x80\xa6")}
+    UIManager:show(info)
+    UIManager:forceRePaint()
+
     local network_list, err = self:getNetworkList()
-    if info then UIManager:close(info) end
+    UIManager:close(info)
     if network_list == nil then
         UIManager:show(InfoMessage:new{text = err})
         return false
@@ -1166,7 +1232,7 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
             if network.password then
                 -- If we hit a preferred network and we're not already connected,
                 -- attempt to connect to said preferred network....
-                logger.dbg("NetworkMgr: Attempting to authenticate on preferred network", util.fixUtf8(network.ssid, "�"))
+                logger.dbg("NetworkMgr: Attempting to authenticate on preferred network", util.fixUtf8(network.ssid, "\xef\xbf\xbd"))
                 success, err_msg = self:authenticateNetwork(network)
                 if success then
                     ssid = network.ssid
@@ -1183,9 +1249,7 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
     -- This happens when we break too early from re-scans triggered by wpa_supplicant itself,
     -- which shouldn't really ever happen since https://github.com/koreader/lj-wpaclient/pull/11
     -- c.f., WpaClient:scanThenGetResults in lj-wpaclient for more details.
-    -- NOTE: In background mode we skip this synchronous busy-wait entirely; connectivityCheck's
-    --       async 250ms polling covers the same ground without freezing the UI for up to 15s.
-    if not background and Device:hasWifiManager() and not success and not ssid then
+    if Device:hasWifiManager() and not success and not ssid then
         -- Don't bother if wpa_supplicant doesn't actually have any configured networks...
         local configured_networks = self:getConfiguredNetworks()
         local has_preferred_networks = configured_networks and #configured_networks > 0
@@ -1207,7 +1271,7 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
                         network.connected = true
                     end
                 end
-                logger.dbg("NetworkMgr: wpa_supplicant automatically connected to network", util.fixUtf8(ssid, "�"), "(after", iter * 0.25, "seconds)")
+                logger.dbg("NetworkMgr: wpa_supplicant automatically connected to network", util.fixUtf8(ssid, "\xef\xbf\xbd"), "(after", iter * 0.25, "seconds)")
             end
         end
     end
@@ -1217,26 +1281,22 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
         if complete_callback then
             complete_callback()
         end
-        logger.dbg("NetworkMgr: Connected to network", util.fixUtf8(ssid, "�"))
-        if not background then
-            -- NOTE: On Kindle, we don't have an explicit obtainIP implementation,
-            --       and authenticateNetwork is async,
-            --       so we don't *actually* have a full connection yet,
-            --       we've just *started* connecting to the requested network...
-            UIManager:show(InfoMessage:new{
-                tag = "NetworkMgr", -- for crazy KOSync purposes
-                text = T(_(Device:isKindle() and "Connecting to network %1…" or "Connected to network %1"), BD.wrap(util.fixUtf8(ssid, "�"))),
-                timeout = 3,
-            })
-        end
+        logger.dbg("NetworkMgr: Connected to network", util.fixUtf8(ssid, "\xef\xbf\xbd"))
+        -- NOTE: On Kindle, we don't have an explicit obtainIP implementation,
+        --       and authenticateNetwork is async,
+        --       so we don't *actually* have a full connection yet,
+        --       we've just *started* connecting to the requested network...
+        UIManager:show(InfoMessage:new{
+            tag = "NetworkMgr", -- for crazy KOSync purposes
+            text = T(_(Device:isKindle() and "Connecting to network %1\xe2\x80\xa6" or "Connected to network %1"), BD.wrap(util.fixUtf8(ssid, "\xef\xbf\xbd"))),
+            timeout = 3,
+        })
     else
-        logger.dbg("NetworkMgr: Failed to connect:", err_msg, "; last attempt on ssid:", ssid and util.fixUtf8(ssid, "�") or "<none>")
-        if not background then
-            UIManager:show(InfoMessage:new{
-                text = err_msg,
-                timeout = 3,
-            })
-        end
+        logger.dbg("NetworkMgr: Failed to connect:", err_msg, "; last attempt on ssid:", ssid and util.fixUtf8(ssid, "\xef\xbf\xbd") or "<none>")
+        UIManager:show(InfoMessage:new{
+            text = err_msg,
+            timeout = 3,
+        })
     end
 
     if not success then
@@ -1248,16 +1308,6 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
                 network_list = network_list,
                 connect_callback = complete_callback,
             })
-        elseif background then
-            -- wpa_supplicant may still connect on its own (e.g., via its global config) even though
-            -- the scan didn't find a confirmed connection yet.  Hand off to connectivityCheck's async
-            -- polling rather than aborting WiFi immediately.
-            if complete_callback then
-                complete_callback()
-            end
-            self.wifi_toggle_long_press = nil
-            -- Return nil (not false) so enableWifi does not trigger _abortWifiConnection.
-            return nil
         else
             -- Let enableWifi tear it all down when we're non-interactive
             success = false

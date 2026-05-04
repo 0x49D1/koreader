@@ -72,6 +72,90 @@ function WpaSupplicant:getNetworkList()
     return list
 end
 
+local function decorateNetworkList(self_ref, list)
+    local saved_networks = self_ref:getAllSavedNetworks()
+    local curr_network = self_ref:getCurrentNetwork()
+    for _, network in ipairs(list) do
+        network.ssid = decodeSSID(network.ssid)
+        network.signal_quality = network:getSignalQuality()
+        local saved_nw = saved_networks:readSetting(network.ssid)
+        if saved_nw then
+            network.password = saved_nw.password
+            network.psk = saved_nw.psk
+        end
+        if curr_network and curr_network.ssid == network.ssid
+                and (curr_network.bssid == "any" or curr_network.bssid == network.bssid) then
+            network.connected = true
+            network.wpa_supplicant_id = curr_network.id
+            logger.dbg("WpaSupplicant: automatically connected to network",
+                util.fixUtf8(curr_network.ssid, "?"))
+        end
+    end
+end
+
+--- Non-blocking scan: issues SCAN to wpa_supplicant and calls on_results(list, err)
+-- asynchronously once results arrive, without blocking the UI event loop.
+function WpaSupplicant:startAsyncNetworkScan(on_results)
+    local wcli, err = WpaClient.new(self.wpa_supplicant.ctrl_interface)
+    if wcli == nil then
+        on_results(nil, T(CLIENT_INIT_ERR_MSG, err))
+        return
+    end
+
+    wcli:attach()
+    local ok
+    ok, err = wcli:doScan()
+    if not ok then
+        wcli:close()
+        on_results(nil, T("An error occurred while scanning: %1.", err))
+        return
+    end
+
+    local self_ref = self
+    local iter = 0
+    local max_iter = 80  -- 80 × 0.25s = 20s, same budget as scanThenGetResults
+
+    local function poll()
+        iter = iter + 1
+
+        -- Non-blocking: drain whatever wpa_supplicant has sent since the last check
+        wcli:waitForEvent(0)
+        local evs = {}
+        wcli:readAllEvents(evs)
+
+        local done = false
+        for _, ev in ipairs(evs) do
+            if ev:isScanEvent() then
+                done = true
+                break
+            end
+            -- CTRL-EVENT-NETWORK-NOT-FOUND: scan is complete but wpa_supplicant found no
+            -- matching configured network; raw results are still available via getScanResults()
+            if ev.msg and ev.msg:find("NETWORK%-NOT%-FOUND") then
+                done = true
+                break
+            end
+        end
+
+        if done or iter >= max_iter then
+            local list
+            list, err = wcli:getScanResults()
+            wcli:close()
+            if list == nil then
+                on_results(nil, T("An error occurred while scanning: %1.", err or "timeout"))
+                return
+            end
+            decorateNetworkList(self_ref, list)
+            on_results(list, nil)
+            return
+        end
+
+        UIManager:scheduleIn(0.25, poll)
+    end
+
+    UIManager:scheduleIn(0.25, poll)
+end
+
 local function calculatePsk(ssid, pwd)
     return bin_to_hex(crypto.pbkdf2_hmac_sha1(pwd, ssid, 4096, 32))
 end
@@ -184,6 +268,56 @@ function WpaSupplicant:authenticateNetwork(network)
     return success, msg
 end
 
+--- Non-blocking authenticate: issues the wpa_supplicant config commands for network
+-- (add/set/enable) and returns immediately without waiting for the auth handshake.
+-- Returns true on success, false + errmsg if the config commands themselves fail.
+-- Actual connection success/failure is detected later via NetworkMgr:connectivityCheck.
+function WpaSupplicant:startAsyncAuthenticateNetwork(network)
+    local wcli, reply, err = WpaClient.new(self.wpa_supplicant.ctrl_interface)
+    if not wcli then
+        return false, T(CLIENT_INIT_ERR_MSG, reply)  -- WpaClient.new returns (nil, err)
+    end
+
+    reply, err = wcli:addNetwork()
+    if reply == nil then
+        wcli:close()
+        return false, err
+    end
+    local nw_id = reply
+
+    reply, err = wcli:setNetwork(nw_id, "ssid", bin_to_hex(network.ssid))
+    if reply == nil or reply == "FAIL" then
+        wcli:removeNetwork(nw_id)
+        wcli:close()
+        return false, T("An error occurred while selecting network: %1.", err)
+    end
+
+    if network.password and #network.password == 0 then
+        reply, err = wcli:setNetwork(nw_id, "key_mgmt", "NONE")
+        if reply == nil or reply == "FAIL" then
+            wcli:removeNetwork(nw_id)
+            wcli:close()
+            return false, T("An error occurred while setting passwordless mode: %1.", err)
+        end
+    else
+        if not network.psk then
+            network.psk = calculatePsk(network.ssid, network.password)
+            self:saveNetwork(network)
+        end
+        reply, err = wcli:setNetwork(nw_id, "psk", network.psk)
+        if reply == nil or reply == "FAIL" then
+            wcli:removeNetwork(nw_id)
+            wcli:close()
+            return false, T("An error occurred while setting password: %1.", err)
+        end
+    end
+
+    wcli:enableNetworkByID(nw_id)
+    network.wpa_supplicant_id = nw_id
+    wcli:close()
+    return true
+end
+
 function WpaSupplicant:disconnectNetwork(network)
     if not network.wpa_supplicant_id then return end
     local wcli, err = WpaClient.new(self.wpa_supplicant.ctrl_interface)
@@ -236,6 +370,8 @@ function WpaSupplicant.init(network_mgr, options)
     network_mgr.getCurrentNetwork = WpaSupplicant.getCurrentNetwork
     network_mgr.authenticateNetwork = WpaSupplicant.authenticateNetwork
     network_mgr.disconnectNetwork = WpaSupplicant.disconnectNetwork
+    network_mgr.startAsyncNetworkScan = WpaSupplicant.startAsyncNetworkScan
+    network_mgr.startAsyncAuthenticateNetwork = WpaSupplicant.startAsyncAuthenticateNetwork
 end
 
 return WpaSupplicant
