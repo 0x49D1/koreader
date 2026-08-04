@@ -9,6 +9,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local WpaClient = require("lj-wpaclient/wpaclient")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
+local time = require("ui/time")
 local util = require("util")
 local _ = require("gettext")
 local T = FFIUtil.template
@@ -53,7 +54,8 @@ function WpaSupplicant:getNetworkList()
 
     for _, network in ipairs(list) do
         network.ssid = decodeSSID(network.ssid)
-        network.signal_quality = network:getSignalQuality()
+        -- NOTE: Never leave this nil: both our own sort and NetworkSetting's compare on it.
+        network.signal_quality = network:getSignalQuality() or 0
         local saved_nw = saved_networks:readSetting(network.ssid)
         if saved_nw then
             --- @todo verify saved_nw.flags == network.flags?
@@ -77,7 +79,11 @@ local function calculatePsk(ssid, pwd)
 end
 
 --- Authenticates network.
-function WpaSupplicant:authenticateNetwork(network)
+-- `deadline` is an optional absolute ui/time value bounding how long we may keep retrying.
+-- Callers that walk several candidate APs pass a single shared one, so the total time spent here is
+-- bounded instead of 30s per AP. Without it we keep the historical 30 retries, which is what a user
+-- who picked a single AP by hand expects.
+function WpaSupplicant:authenticateNetwork(network, deadline)
     local wcli, reply, err
 
     wcli, err = WpaClient.new(self.wpa_supplicant.ctrl_interface)
@@ -121,12 +127,28 @@ function WpaSupplicant:authenticateNetwork(network)
     local cnt = 0
     local failure_cnt = 0
     local max_retry = 30
-    local info = InfoMessage:new{text = _("Authenticating…")}
+    local info = InfoMessage:new{text = _("Authenticating… (tap to cancel)")}
     local success = false
     local msg = _("Authenticated")
+    local aborted = false
+    local timed_out = false
     UIManager:show(info)
     UIManager:forceRePaint()
+    -- Discard input queued before we got here, so it can't read as an instant cancellation.
+    self:userRequestedAbort()
     while cnt < max_retry do
+        -- We block the UI loop for up to a second per iteration, so poll for a cancel by hand.
+        if self:userRequestedAbort() then
+            logger.info("WpaSupplicant:authenticateNetwork: aborted by user input")
+            aborted = true
+            break
+        end
+        if deadline and time.now() >= deadline then
+            logger.warn("WpaSupplicant:authenticateNetwork: out of time")
+            timed_out = true
+            break
+        end
+
         -- Start by checking if we're not actually connected already...
         -- NOTE: This is mainly to catch corner-cases where our preferred network list differs from the system's,
         --       and ours happened to be sorted earlier because of a better signal quality...
@@ -178,10 +200,15 @@ function WpaSupplicant:authenticateNetwork(network)
     wcli:close()
     UIManager:close(info)
     UIManager:forceRePaint()
-    if cnt >= max_retry then
+    self:resetInputState()
+    if aborted then
+        success, msg = false, _("Canceled")
+    elseif timed_out or cnt >= max_retry then
         success, msg = false, _("Timed out")
     end
-    return success, msg
+    -- NOTE: `aborted` *has* to be reported out of band: we consumed the tap that caused it, so a
+    --       caller polling for input again would never see it and would just try the next AP.
+    return success, msg, aborted
 end
 
 function WpaSupplicant:disconnectNetwork(network)

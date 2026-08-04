@@ -410,6 +410,18 @@ function NetworkSetting:init()
 
     local gray_bg = Blitbuffer.COLOR_GRAY_E
     local items = {}
+    -- Callers are expected to filter this out, c.f., NetworkMgr:reconnectOrShowNetworkMenu,
+    -- but an empty popup with no explanation would be a terrible fallback.
+    if not self.network_list or #self.network_list == 0 then
+        UIManager:nextTick(function()
+            UIManager:close(self)
+            UIManager:show(InfoMessage:new{
+                text = _("No Wi-Fi networks found."),
+                timeout = 3,
+            })
+        end)
+        self.network_list = {}
+    end
     table.sort(self.network_list,
                function(l, r) return l.signal_quality > r.signal_quality end)
     for idx, network in ipairs(self.network_list) do
@@ -528,7 +540,7 @@ end
 function NetworkSetting:onCloseWidget()
     -- If we don't have a connectivity check ticking, assume we're done with this connection attempt *now*
     if not NetworkMgr.pending_connectivity_check then
-        NetworkMgr.pending_connection = false
+        NetworkMgr:clearPendingConnection()
     end
     UIManager:setDirty(nil, "ui", self.popup.dimen)
 end

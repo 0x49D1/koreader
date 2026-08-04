@@ -22,6 +22,23 @@ require("ffi/posix_h")
 -- We unfortunately don't have that one in ffi/posix_h :/
 local EBUSY = 16
 
+-- How long we allow pending_connection to stay raised before we consider it stale and ignore it.
+-- Comfortably past the 45s connectivityCheck budget, so this only ever trips on a genuine leak.
+local PENDING_CONNECTION_TIMEOUT = time.s(60)
+
+-- Total wall-clock budget for the whole "authenticate on our preferred networks" phase.
+-- Without it, authenticateNetwork's 30s-per-AP retry loop is multiplied by the number of
+-- saved networks in range, which can block the UI for minutes when none of them answer.
+local AUTH_BUDGET = time.s(20)
+
+-- Minimum time we always leave for wpa_supplicant to associate on its own, even if the
+-- authentication phase already blew through AUTH_BUDGET.
+local ASSOC_MIN_BUDGET = time.s(5)
+
+-- How many 250ms iterations of the association wait we allow when *both* scans came up empty
+-- (vs. the usual 60, i.e. 15s): just enough to cover an interface that wasn't up yet.
+local SCAN_EMPTY_GRACE_ITER = 20
+
 local NetworkMgr = {
     is_wifi_on = false,
     is_connected = false,
@@ -29,12 +46,25 @@ local NetworkMgr = {
 
     pending_connectivity_check = false,
     pending_connection = false,
+    -- Monotonic timestamp of when pending_connection was raised, so a leaked flag can expire.
+    pending_connection_since = nil,
     _before_action_tripped = nil,
 
     -- SSID for which the current DHCP lease was obtained.
     -- Used by hasLeaseForCurrentNetwork() to detect stale leases after a network switch (#14790).
     lease_ssid = nil,
 }
+
+-- Close one of our connect-time InfoMessages *without* tripping its user-cancel dismiss_callback.
+-- NOTE: InfoMessage fires dismiss_callback on *every* close, not just on a tap,
+--       c.f., InfoMessage:onCloseWidget, so all of our own closes have to go through this.
+local function closeQuietly(widget)
+    if not widget then
+        return
+    end
+    widget.dismiss_callback = nil
+    UIManager:close(widget)
+end
 
 function NetworkMgr:readNWSettings()
     self.nw_settings = LuaSettings:open(DataStorage:getSettingsDir().."/network.lua")
@@ -59,20 +89,78 @@ function NetworkMgr:_abortWifiConnection()
         self:turnOffWifi()
     end
     -- We're obviously done with this connection attempt
+    self:clearPendingConnection()
+end
+
+function NetworkMgr:raisePendingConnection()
+    self.pending_connection = true
+    self.pending_connection_since = time.now()
+end
+
+function NetworkMgr:clearPendingConnection()
     self.pending_connection = false
+    self.pending_connection_since = nil
+end
+
+-- True if pending_connection is raised *and* still plausibly refers to a live attempt.
+-- A stale flag would otherwise silently swallow every subsequent connection attempt until
+-- KOReader is restarted, as requestToTurnOnWifi would keep returning EBUSY.
+function NetworkMgr:hasLivePendingConnection()
+    if not self.pending_connection then
+        return false
+    end
+    -- A ticking connectivity check means the attempt is demonstrably still alive, no matter its age.
+    if not self.pending_connectivity_check
+        and self.pending_connection_since
+        and time.now() - self.pending_connection_since >= PENDING_CONNECTION_TIMEOUT then
+        logger.warn("NetworkMgr: stale pending_connection flag, clearing it")
+        self:clearPendingConnection()
+        return false
+    end
+    return true
+end
+
+-- Check whether the user asked us to give up on a connection attempt that's blocking the UI loop.
+-- Our synchronous phases (scanning, authenticating, associating) never let UIManager tick, so a tap
+-- would just sit in the input queue unnoticed; drain it by hand, c.f., goOnlineToRun.
+-- `wait_time` is an optional ui/time value to block for; omit it for a non-blocking poll.
+-- NOTE: Callers *must* call resetInputState once they're out of their blocking loop.
+function NetworkMgr:userRequestedAbort(wait_time)
+    local Input = Device.input
+    -- We don't let the UI loop tick, so `now` never changes, which is good: it keeps us from
+    -- disturbing the task queue handling.
+    local now = UIManager:getTime()
+    local input_events = Input:waitEvent(now, wait_time and now + wait_time or now)
+    if not input_events then
+        return false
+    end
+    for __, ev in ipairs(input_events) do
+        -- We'll want to abort on actual single taps only, in case there's extra noise from stuff like a gyro or something...
+        if ev.handler == "onGesture" then
+            local args = unpack(ev.args, 1, ev.args.n)
+            if args.ges == "tap" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function NetworkMgr:resetInputState()
+    Device.input:resetState()
 end
 
 -- Attempt to deal with platforms that don't guarantee isConnected when turnOnWifi returns,
 -- so that we only attempt to connect to WiFi *once* when using the beforeWifiAction framework...
 function NetworkMgr:requestToTurnOnWifi(wifi_cb, interactive)
-    if self.pending_connection then
+    if self:hasLivePendingConnection() then
         -- We've already enabled WiFi, don't try again until the earlier attempt succeeds or fails...
         return EBUSY
     end
 
     -- Connecting will take a few seconds, broadcast that information so affected modules/plugins can react.
     UIManager:broadcastEvent(Event:new("NetworkConnecting"))
-    self.pending_connection = true
+    self:raisePendingConnection()
 
     return self:turnOnWifi(wifi_cb, interactive)
 end
@@ -87,8 +175,12 @@ function NetworkMgr:connectivityCheck(iter, callback, widget)
 
         -- Handle the UI warning if it's from a beforeWifiAction...
         if widget then
-            UIManager:close(widget)
-            UIManager:show(InfoMessage:new{ text = _("Error connecting to the network") })
+            -- _abortWifiConnection already ran, don't let the widget's cancel hook run it again
+            closeQuietly(widget)
+            UIManager:show(InfoMessage:new{
+                text = _("Error connecting to the network"),
+                timeout = 3,
+            })
         end
         return
     end
@@ -110,7 +202,8 @@ function NetworkMgr:connectivityCheck(iter, callback, widget)
 
         -- Handle the UI & callback if it's from a beforeWifiAction...
         if widget then
-            UIManager:close(widget)
+            -- We succeeded, so this is emphatically *not* a user cancellation
+            closeQuietly(widget)
         end
         if callback then
             callback()
@@ -126,7 +219,7 @@ function NetworkMgr:connectivityCheck(iter, callback, widget)
         end
         self.pending_connectivity_check = false
         -- We're done, so we can stop blocking concurrent connection attempts
-        self.pending_connection = false
+        self:clearPendingConnection()
     else
         UIManager:scheduleIn(0.25, self.connectivityCheck, self, iter + 1, callback, widget)
     end
@@ -193,7 +286,7 @@ function NetworkMgr:getNetworkInterfaceName() end
 function NetworkMgr:getConfiguredNetworks() end -- From the *backend*, e.g., wpa_cli list_networks (as opposed to `getAllSavedNetworks`)
 function NetworkMgr:getNetworkList() end
 function NetworkMgr:getCurrentNetwork() end
-function NetworkMgr:authenticateNetwork(network) end
+function NetworkMgr:authenticateNetwork(network, deadline) end
 function NetworkMgr:disconnectNetwork(network) end
 -- NOTE: This is currently only called on hasWifiManager platforms!
 function NetworkMgr:obtainIP() end
@@ -420,7 +513,7 @@ function NetworkMgr:disableWifi(cb, interactive)
         os.execute("pkill -TERM restore-wifi-async.sh 2>/dev/null")
     end
     -- Can't be connecting since we're killing Wi-Fi ;)
-    self.pending_connection = false
+    self:clearPendingConnection()
 
     self:turnOffWifi(complete_callback)
 
@@ -461,7 +554,7 @@ function NetworkMgr:promptWifiOn(complete_callback)
     -- If there's already an ongoing connection attempt, don't even display the ConfirmBox,
     -- as that's just confusing, especially on Android, because you might have seen the one you tapped "Turn on" on disappear,
     -- and be surprised by new ones that popped up out of focus while the system settings were opened...
-    if self.pending_connection then
+    if self:hasLivePendingConnection() then
         -- Like other beforeWifiAction backends, the callback is forfeit anyway
         logger.warn("NetworkMgr:promptWifiOn: A previous connection attempt is still ongoing!")
         return
@@ -490,7 +583,8 @@ end
 function NetworkMgr:promptWifi(complete_callback, long_press, interactive)
     local text = _("Wi-Fi is enabled, but you're currently not connected to a network.")
     -- Detail whether there's an attempt and/or a connectivity check in progress.
-    if self.pending_connection then
+    local pending_connection = self:hasLivePendingConnection()
+    if pending_connection then
         -- NOTE: Incidentally, this means that tapping Connect would yield EBUSY, so we gray it out...
         text = text .. "\n" .. _("Please note that a connection attempt is currently in progress!")
     end
@@ -507,7 +601,7 @@ function NetworkMgr:promptWifi(complete_callback, long_press, interactive)
             self:toggleWifiOff(complete_callback, interactive)
         end,
         choice2_text = _("Connect"),
-        choice2_enabled = not self.pending_connection,
+        choice2_enabled = not pending_connection,
         choice2_callback = function()
             self:toggleWifiOn(complete_callback, long_press, interactive)
         end,
@@ -536,7 +630,15 @@ function NetworkMgr:turnOnWifiAndWaitForConnection(callback)
         -- fall through — no return
     end
 
-    local info = InfoMessage:new{ text = _("Connecting to Wi-Fi…") }
+    local info = InfoMessage:new{
+        text = _("Connecting to Wi-Fi… (tap to cancel)"),
+        -- NOTE: The connectivity check is scheduled, so the UI loop *is* live here, which means a
+        --       plain dismiss_callback is enough to abort instead of waiting out the full 45s.
+        dismiss_callback = function()
+            logger.info("NetworkMgr: connection attempt cancelled by user")
+            self:_abortWifiConnection()
+        end,
+    }
     UIManager:show(info)
     UIManager:forceRePaint()
 
@@ -552,13 +654,14 @@ function NetworkMgr:turnOnWifiAndWaitForConnection(callback)
     if status == false then
         logger.warn("NetworkMgr:turnOnWifiAndWaitForConnection: Connection failed!")
         self:_abortWifiConnection()
-        UIManager:close(info)
+        closeQuietly(info)
         return false
     elseif status == EBUSY then
         logger.warn("NetworkMgr:turnOnWifiAndWaitForConnection: A previous connection attempt is still ongoing!")
         -- We might lose a callback in case the previous attempt wasn't from the same action,
         -- but it's just plain saner to just abort here, as we'd risk calling the same thing over and over...
-        UIManager:close(info)
+        -- NOTE: Quietly, because the attempt still in flight isn't ours to cancel.
+        closeQuietly(info)
         return
     end
 
@@ -768,9 +871,6 @@ function NetworkMgr:goOnlineToRun(callback)
         return false
     end
 
-    -- We'll do terrible things with this later...
-    local Input = Device.input
-
     -- In case we abort before the beforeWifiAction, we won't pass it the callback, but run it ourselves,
     -- to avoid it firing too late (or at the very least being pinned for too long).
     local info = self:beforeWifiAction()
@@ -804,10 +904,9 @@ function NetworkMgr:goOnlineToRun(callback)
     while not self.is_connected do
         if iter == 0 then
             -- Display a slightly more accurate IM while we wait...
-            if info then
-                UIManager:close(info)
-            end
-            info = InfoMessage:new{ text = _("Waiting for network connectivity…") }
+            -- NOTE: Quietly, as we're swapping the message out, not giving up on the attempt.
+            closeQuietly(info)
+            info = InfoMessage:new{ text = _("Waiting for network connectivity… (tap to cancel)") }
             UIManager:show(info)
             UIManager:forceRePaint()
         end
@@ -821,44 +920,25 @@ function NetworkMgr:goOnlineToRun(callback)
 
         -- NOTE: Here be dragons! We want to be able to abort on user input, so,
         --       handle the 250ms chunks of waiting via our actual input polling...
-        -- We don't actually let the actual UI loop tick, so `now` will never change,
-        -- which is good, we don't want to disturb the task queue handling.
-        -- (And we actually want a fixed 250ms select anyway).
         -- NOTE: This *does* mean that multiple bursts of input events *will*
         --       make this loop run for less than 120 * 250ms, as select could return early.
         --       Assuming we don't actually abort *because* of said input (e.g., not taps) ;).
-        local now = UIManager:getTime()
-        local input_events = Input:waitEvent(now, now + time.ms(250))
-        if input_events then
-            for __, ev in ipairs(input_events) do
-                -- We'll want to abort on actual single taps only, in case there's extra noise from stuff like a gyro or something...
-                if ev.handler == "onGesture" then
-                    local args = unpack(ev.args, 1, ev.args.n)
-                    if args.ges == "tap" then
-                        logger.warn("NetworkMgr:goOnlineToRun: Aborted by user input!")
-                        success = false
-                        -- No need to check further args
-                        break
-                    end
-                end
-            end
-            -- Break out of the actual loop on abort
-            if not success then
-                break
-            end
+        if self:userRequestedAbort(time.ms(250)) then
+            logger.warn("NetworkMgr:goOnlineToRun: Aborted by user input!")
+            success = false
+            break
         end
 
         self:queryNetworkState()
     end
 
     -- To make our previous input shenanigans slightly less crazy, reset the whole input state.
-    Input:resetState()
+    self:resetInputState()
 
     -- Close the initial "Connecting..." InfoMessage from turnOnWifiAndWaitForConnection via beforeWifiAction,
     -- or our own "Waiting for network connectivity" one.
-    if info then
-        UIManager:close(info)
-    end
+    -- NOTE: Quietly, since this loop handles its own abort/teardown below.
+    closeQuietly(info)
 
     -- Check whether we connected successfully...
     if success then
@@ -875,10 +955,13 @@ function NetworkMgr:goOnlineToRun(callback)
         -- We're not connected :(
         logger.info("Failed to connect to Wi-Fi after", iter * 0.25, "seconds, giving up!")
         self:_abortWifiConnection()
-        UIManager:show(InfoMessage:new{ text = _("Error connecting to the network") })
+        UIManager:show(InfoMessage:new{
+            text = _("Error connecting to the network"),
+            timeout = 3,
+        })
     end
     -- We're done, reset the pending connection flag, as we don't have any scheduled connectivity check to do it for us.
-    self.pending_connection = false
+    self:clearPendingConnection()
 
     return success
 end
@@ -1113,6 +1196,12 @@ function NetworkMgr:getMenuTable(common_settings)
 end
 
 function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
+    -- Discard input queued before we got here (the menu tap, the ConfirmBox tap, ...): our callers
+    -- block the UI loop for seconds, so it would otherwise read as an immediate cancellation below.
+    -- NOTE: Reset right away, so the early returns below don't have to care about it.
+    self:userRequestedAbort()
+    self:resetInputState()
+
     local info = InfoMessage:new{text = _("Scanning for networks…")}
     UIManager:show(info)
     UIManager:forceRePaint()
@@ -1133,6 +1222,24 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
             UIManager:show(InfoMessage:new{text = err})
             return false
         end
+    end
+
+    -- Still nothing after the rescan. If wpa_supplicant has no configured networks either, there's
+    -- genuinely nothing to connect to (e.g., on a plane), so don't burn the association wait below.
+    -- NOTE: We *do* still give configured networks their (shortened, c.f. SCAN_EMPTY_GRACE below)
+    --       grace period, as both scans may simply have run before the interface was ready.
+    -- NOTE: false (instead of nil) is deliberate: it has enableWifi tear Wi-Fi back down for us.
+    local configured_networks = Device:hasWifiManager() and self:getConfiguredNetworks() or nil
+    local has_preferred_networks = configured_networks and #configured_networks > 0
+    local scan_was_empty = #network_list == 0
+    if scan_was_empty and not has_preferred_networks then
+        logger.warn("NetworkMgr: no Wi-Fi networks in range")
+        self.wifi_toggle_long_press = nil
+        UIManager:show(InfoMessage:new{
+            text = _("No Wi-Fi networks found."),
+            timeout = 3,
+        })
+        return false
     end
 
     table.sort(network_list,
@@ -1164,19 +1271,43 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
 
     -- Next, look for our own preferred networks...
     local err_msg = _("Connection failed")
+    -- Budget the *whole* phase rather than each AP: authenticateNetwork retries for up to 30s on its
+    -- own, and we walk every preferred network in range, so N unreachable ones blocked us for N*30s.
+    -- NOTE: Shared with the association wait below, so the two can't stack.
+    local deadline = time.now() + AUTH_BUDGET
+    local aborted = false
+    local polled_input = false
+    local function checkAbort(wait_time)
+        polled_input = true
+        return self:userRequestedAbort(wait_time)
+    end
     if not success then
         for dummy, network in ipairs(network_list) do
             if network.password then
                 -- If we hit a preferred network and we're not already connected,
                 -- attempt to connect to said preferred network....
                 logger.dbg("NetworkMgr: Attempting to authenticate on preferred network", util.fixUtf8(network.ssid, "�"))
-                success, err_msg = self:authenticateNetwork(network)
+                local auth_aborted
+                success, err_msg, auth_aborted = self:authenticateNetwork(network, deadline)
                 if success then
                     ssid = network.ssid
                     network.connected = true
                     break
                 else
                     logger.dbg("NetworkMgr: authentication failed:", err_msg)
+                end
+                -- NOTE: authenticateNetwork polls for a cancel itself, and consumes the tap when it
+                --       finds one, so we have to trust its verdict rather than poll again.
+                if auth_aborted or checkAbort() then
+                    logger.info("NetworkMgr: connection attempt aborted by user input")
+                    aborted = true
+                    err_msg = _("Canceled")
+                    break
+                end
+                if time.now() >= deadline then
+                    logger.warn("NetworkMgr: authentication budget exhausted, giving up")
+                    err_msg = _("Timed out")
+                    break
                 end
             end
         end
@@ -1186,17 +1317,31 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
     -- This happens when we break too early from re-scans triggered by wpa_supplicant itself,
     -- which shouldn't really ever happen since https://github.com/koreader/lj-wpaclient/pull/11
     -- c.f., WpaClient:scanThenGetResults in lj-wpaclient for more details.
-    if Device:hasWifiManager() and not success and not ssid then
+    if Device:hasWifiManager() and not success and not ssid and not aborted then
         -- Don't bother if wpa_supplicant doesn't actually have any configured networks...
-        local configured_networks = self:getConfiguredNetworks()
-        local has_preferred_networks = configured_networks and #configured_networks > 0
-
         local iter = has_preferred_networks and 0 or 60
-        -- We wait 15s at most (like the restore-wifi-async script)
+        -- We wait 15s at most (like the restore-wifi-async script), or just a short grace period if
+        -- the scans came up empty, since there's much less reason to expect a late association.
+        if scan_was_empty then
+            iter = has_preferred_networks and (60 - SCAN_EMPTY_GRACE_ITER) or 60
+        end
+        -- Bound by the shared wall-clock budget, but never let the authentication phase starve this
+        -- wait entirely: it's where slow-but-successful associations used to land.
+        deadline = math.max(deadline, time.now() + ASSOC_MIN_BUDGET)
         while not success and iter < 60 do
-            -- Check every 250ms
+            if time.now() >= deadline then
+                logger.warn("NetworkMgr: connection budget exhausted while waiting for association")
+                err_msg = _("Timed out")
+                break
+            end
+            -- Check every 250ms, spending the wait on input polling so a tap can still abort us
             iter = iter + 1
-            ffiutil.usleep(250 * 1e+3)
+            if checkAbort(time.ms(250)) then
+                logger.info("NetworkMgr: connection attempt aborted by user input")
+                aborted = true
+                err_msg = _("Canceled")
+                break
+            end
 
             local nw = self:getCurrentNetwork()
             if nw then
@@ -1211,6 +1356,10 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
                 logger.dbg("NetworkMgr: wpa_supplicant automatically connected to network", util.fixUtf8(ssid, "�"), "(after", iter * 0.25, "seconds)")
             end
         end
+    end
+
+    if polled_input then
+        self:resetInputState()
     end
 
     if success then
@@ -1243,7 +1392,11 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
     if not success then
         -- NOTE: Also supports a disconnect_callback, should we use it for something?
         --       Tearing down Wi-Fi completely when tapping "disconnect" would feel a bit harsh, though...
-        if interactive then
+        if aborted then
+            -- The user asked us to stop, so don't shove the AP list in their face,
+            -- and let enableWifi tear it all down, like in the non-interactive case.
+            success = false
+        elseif interactive then
             -- We don't want to display the AP list for non-interactive callers (e.g., beforeWifiAction framework)...
             UIManager:show(require("ui/widget/networksetting"):new{
                 network_list = network_list,

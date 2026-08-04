@@ -148,3 +148,277 @@ describe("NetworkMgr:hasLeaseForCurrentNetwork", function()
         package.loaded["ui/network/manager"] = nil
     end)
 end)
+
+describe("NetworkMgr pending_connection lifecycle", function()
+    local NetworkMgr, time
+
+    setup(function()
+        require("commonrequire")
+        time = require("ui/time")
+        local Device = require("device")
+        function Device:initNetworkManager(mgr)
+            function mgr:turnOnWifi() end
+            function mgr:turnOffWifi() end
+            function mgr:obtainIP() end
+            function mgr:releaseIP() end
+            function mgr:restoreWifiAsync() end
+        end
+        function Device:hasWifiRestore() return false end
+    end)
+
+    before_each(function()
+        package.loaded["ui/network/manager"] = nil
+        G_reader_settings:saveSetting("wifi_was_on", false)
+        NetworkMgr = require("ui/network/manager")
+    end)
+
+    after_each(function()
+        package.loaded["ui/network/manager"] = nil
+    end)
+
+    it("reports no live connection when the flag is down", function()
+        NetworkMgr:clearPendingConnection()
+        assert.is_false(NetworkMgr:hasLivePendingConnection())
+    end)
+
+    it("reports a live connection right after the flag is raised", function()
+        NetworkMgr:raisePendingConnection()
+        assert.is_true(NetworkMgr:hasLivePendingConnection())
+        assert.is_not_nil(NetworkMgr.pending_connection_since)
+    end)
+
+    it("expires a stale flag so later attempts aren't swallowed", function()
+        NetworkMgr:raisePendingConnection()
+        -- Pretend the attempt that raised it died without ever clearing it.
+        NetworkMgr.pending_connection_since = time.now() - time.s(120)
+        assert.is_false(NetworkMgr:hasLivePendingConnection())
+        -- ...and the flag itself is cleaned up, so requestToTurnOnWifi won't return EBUSY.
+        assert.is_false(NetworkMgr.pending_connection)
+        assert.is_nil(NetworkMgr.pending_connection_since)
+    end)
+
+    it("clears the timestamp along with the flag", function()
+        NetworkMgr:raisePendingConnection()
+        NetworkMgr:clearPendingConnection()
+        assert.is_false(NetworkMgr.pending_connection)
+        assert.is_nil(NetworkMgr.pending_connection_since)
+    end)
+
+    teardown(function()
+        local Device = require("device")
+        function Device:initNetworkManager() end
+        function Device:hasWifiRestore() return false end
+        package.loaded["ui/network/manager"] = nil
+    end)
+end)
+
+describe("NetworkMgr:reconnectOrShowNetworkMenu", function()
+    local NetworkMgr, UIManager, time
+    local shown, auth_calls, obtain_ip_calls
+    local real_show, real_close, real_force_repaint, real_now
+    local real_has_wifi_manager, real_has_wifi_restore, real_init_nm
+    -- Virtual clock, so we can exercise the wall-clock budget without actually waiting.
+    local fake_clock
+
+    setup(function()
+        require("commonrequire")
+        UIManager = require("ui/uimanager")
+        time = require("ui/time")
+        local Device = require("device")
+        -- Capture the originals up front: Device and UIManager are process-wide singletons, so
+        -- anything we don't put back leaks into every later spec.
+        real_init_nm = Device.initNetworkManager
+        real_has_wifi_restore = Device.hasWifiRestore
+        real_has_wifi_manager = Device.hasWifiManager
+        real_show, real_close, real_force_repaint = UIManager.show, UIManager.close, UIManager.forceRePaint
+        real_now = time.now
+
+        function Device:initNetworkManager(mgr)
+            function mgr:turnOnWifi() end
+            function mgr:turnOffWifi() end
+            function mgr:releaseIP() end
+            function mgr:restoreWifiAsync() end
+        end
+        function Device:hasWifiRestore() return false end
+        function Device:hasWifiManager() return true end
+    end)
+
+    before_each(function()
+        package.loaded["ui/network/manager"] = nil
+        G_reader_settings:saveSetting("wifi_was_on", false)
+        NetworkMgr = require("ui/network/manager")
+
+        shown, auth_calls, obtain_ip_calls = {}, 0, 0
+        fake_clock = time.s(1000)
+
+        -- Don't actually paint anything, just record what we'd have told the user.
+        UIManager.show = function(_self, widget) table.insert(shown, widget and widget.text or "") end
+        UIManager.close = function() end
+        UIManager.forceRePaint = function() end
+        time.now = function() return fake_clock end
+
+        -- No user input, and nothing that touches a real wpa_supplicant socket.
+        function NetworkMgr:userRequestedAbort() return false end
+        function NetworkMgr:resetInputState() end
+        function NetworkMgr:getConfiguredNetworks() return {} end
+        function NetworkMgr:getCurrentNetwork() return nil end
+        function NetworkMgr:obtainIP() obtain_ip_calls = obtain_ip_calls + 1 end
+    end)
+
+    after_each(function()
+        UIManager.show, UIManager.close, UIManager.forceRePaint = real_show, real_close, real_force_repaint
+        time.now = real_now
+        -- NetworkMgr:init() and the InfoMessages built by the code under test schedule real tasks,
+        -- stamped with our frozen clock; don't leave them in the queue for the next spec.
+        UIManager:quit()
+        package.loaded["ui/network/manager"] = nil
+    end)
+
+    local function wasShown(needle)
+        for _, text in ipairs(shown) do
+            if type(text) == "string" and text:find(needle, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    it("gives up immediately when no networks are in range", function()
+        local scans = 0
+        function NetworkMgr:getNetworkList()
+            scans = scans + 1
+            return {}
+        end
+        function NetworkMgr:authenticateNetwork()
+            auth_calls = auth_calls + 1
+            return false, "should not be reached"
+        end
+
+        assert.is_false(NetworkMgr:reconnectOrShowNetworkMenu(nil, true))
+        -- One scan, plus the historical rescan-on-empty workaround for #4387.
+        assert.is.same(2, scans)
+        assert.is.same(0, auth_calls)
+        assert.is.same(0, obtain_ip_calls)
+        assert.is_true(wasShown("No Wi-Fi networks found."))
+    end)
+
+    it("bounds the total time spent authenticating across saved networks", function()
+        function NetworkMgr:getNetworkList()
+            local list = {}
+            for i = 1, 5 do
+                table.insert(list, {
+                    ssid = "net" .. i,
+                    signal_quality = 50,
+                    flags = "[WPA2-PSK-CCMP][ESS]",
+                    password = "hunter2",
+                })
+            end
+            return list
+        end
+        -- Every AP burns 8s and fails, as an unreachable saved network would.
+        function NetworkMgr:authenticateNetwork()
+            auth_calls = auth_calls + 1
+            fake_clock = fake_clock + time.s(8)
+            return false, "Timed out"
+        end
+
+        assert.is_false(NetworkMgr:reconnectOrShowNetworkMenu(nil, false))
+        -- 20s budget / 8s per AP: we stop after the third instead of walking all five.
+        assert.is.same(3, auth_calls)
+        assert.is.same(0, obtain_ip_calls)
+    end)
+
+    it("stops walking saved networks as soon as one connects", function()
+        function NetworkMgr:getNetworkList()
+            return {
+                {ssid = "near", signal_quality = 90, flags = "[WPA2-PSK-CCMP][ESS]", password = "a"},
+                {ssid = "far", signal_quality = 10, flags = "[WPA2-PSK-CCMP][ESS]", password = "b"},
+            }
+        end
+        function NetworkMgr:authenticateNetwork()
+            auth_calls = auth_calls + 1
+            return true, "Authenticated"
+        end
+
+        assert.is_true(NetworkMgr:reconnectOrShowNetworkMenu(nil, false))
+        assert.is.same(1, auth_calls)
+        assert.is.same(1, obtain_ip_calls)
+        -- Sorted by signal quality, so the strongest AP is the one we land on.
+        assert.is.same("near", NetworkMgr.lease_ssid)
+    end)
+
+    it("aborts without showing the AP list when the user taps to cancel", function()
+        function NetworkMgr:getNetworkList()
+            return {
+                {ssid = "net1", signal_quality = 50, flags = "[WPA2-PSK-CCMP][ESS]", password = "a"},
+                {ssid = "net2", signal_quality = 40, flags = "[WPA2-PSK-CCMP][ESS]", password = "b"},
+            }
+        end
+        function NetworkMgr:authenticateNetwork()
+            auth_calls = auth_calls + 1
+            return false, "Timed out"
+        end
+        -- False for the pre-drain, true afterwards: this also pins that the pre-drain's verdict is
+        -- discarded (it exists to throw away the tap that got us here) rather than read as a cancel.
+        local abort_polls = 0
+        function NetworkMgr:userRequestedAbort()
+            abort_polls = abort_polls + 1
+            return abort_polls > 1
+        end
+
+        -- Interactive, so without the abort we'd have popped the AP list up.
+        assert.is_false(NetworkMgr:reconnectOrShowNetworkMenu(nil, true))
+        assert.is.same(1, auth_calls)
+        assert.is.same(0, obtain_ip_calls)
+        assert.is.same(2, abort_polls)
+        assert.is_true(wasShown("Canceled"))
+    end)
+
+    it("honors an abort reported by authenticateNetwork itself", function()
+        -- Regression: authenticateNetwork polls for the cancel and *consumes* the tap, so polling
+        -- again here finds nothing. The abort has to come back as a third return value, or we'd
+        -- just carry on to the next saved network and the cancel would only skip one AP.
+        function NetworkMgr:getNetworkList()
+            return {
+                {ssid = "net1", signal_quality = 50, flags = "[WPA2-PSK-CCMP][ESS]", password = "a"},
+                {ssid = "net2", signal_quality = 40, flags = "[WPA2-PSK-CCMP][ESS]", password = "b"},
+            }
+        end
+        function NetworkMgr:authenticateNetwork()
+            auth_calls = auth_calls + 1
+            return false, "Canceled", true   -- third value: aborted
+        end
+        -- Nothing left in the input queue for us to find.
+        function NetworkMgr:userRequestedAbort() return false end
+
+        assert.is_false(NetworkMgr:reconnectOrShowNetworkMenu(nil, true))
+        assert.is.same(1, auth_calls)   -- stopped; did NOT walk on to net2
+        assert.is.same(0, obtain_ip_calls)
+    end)
+
+    it("does not fire the cancel callback when connectivityCheck succeeds", function()
+        -- closeQuietly's raison d'être: InfoMessage fires dismiss_callback on *every* close, so a
+        -- successful connection must not be mistaken for a user cancellation and torn back down.
+        local aborted_by_callback = false
+        local widget = {dismiss_callback = function() aborted_by_callback = true end}
+        function NetworkMgr:queryNetworkState()
+            self.is_wifi_on, self.is_connected = true, true
+        end
+        function NetworkMgr:getCurrentNetwork() return {ssid = "HomeNet"} end
+
+        NetworkMgr:connectivityCheck(1, nil, widget)
+
+        assert.is_false(aborted_by_callback)
+        assert.is_nil(widget.dismiss_callback)
+        assert.is_false(NetworkMgr.pending_connection)
+    end)
+
+    teardown(function()
+        local Device = require("device")
+        -- Put the singleton back exactly as we found it, hasWifiManager included.
+        Device.initNetworkManager = real_init_nm
+        Device.hasWifiRestore = real_has_wifi_restore
+        Device.hasWifiManager = real_has_wifi_manager
+        package.loaded["ui/network/manager"] = nil
+    end)
+end)
