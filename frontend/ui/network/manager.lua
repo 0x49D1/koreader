@@ -39,6 +39,10 @@ local ASSOC_MIN_BUDGET = time.s(5)
 -- (vs. the usual 60, i.e. 15s): just enough to cover an interface that wasn't up yet.
 local SCAN_EMPTY_GRACE_ITER = 20
 
+-- How many non-tap input events we're willing to stash for replay while we're hogging the UI loop.
+-- A sane bound, as replaying a huge backlog of stale gestures would be worse than dropping it.
+local MAX_DEFERRED_INPUT_EVENTS = 32
+
 local NetworkMgr = {
     is_wifi_on = false,
     is_connected = false,
@@ -48,6 +52,8 @@ local NetworkMgr = {
     pending_connection = false,
     -- Monotonic timestamp of when pending_connection was raised, so a leaked flag can expire.
     pending_connection_since = nil,
+    -- Input events consumed while we were blocking the UI loop, pending replay.
+    deferred_input_events = nil,
     _before_action_tripped = nil,
 
     -- SSID for which the current DHCP lease was obtained.
@@ -120,34 +126,79 @@ function NetworkMgr:hasLivePendingConnection()
     return true
 end
 
+function NetworkMgr:_pollInput(wait_time)
+    -- We don't let the UI loop tick, so `now` never changes, which is good: it keeps us from
+    -- disturbing the task queue handling.
+    local now = UIManager:getTime()
+    return Device.input:waitEvent(now, wait_time and now + wait_time or now)
+end
+
+-- Drain and *drop* whatever input is already queued (the menu tap, the ConfirmBox tap, ...).
+-- Our callers block the UI loop for seconds before they start polling, so that input would
+-- otherwise be sitting there waiting for us and read as an immediate cancellation.
+function NetworkMgr:discardQueuedInput()
+    self:_pollInput()
+end
+
 -- Check whether the user asked us to give up on a connection attempt that's blocking the UI loop.
 -- Our synchronous phases (scanning, authenticating, associating) never let UIManager tick, so a tap
 -- would just sit in the input queue unnoticed; drain it by hand, c.f., goOnlineToRun.
 -- `wait_time` is an optional ui/time value to block for; omit it for a non-blocking poll.
--- NOTE: Callers *must* call resetInputState once they're out of their blocking loop.
+-- NOTE: Callers *must* call resetInputState and replayDeferredInput once they're out of the loop.
 function NetworkMgr:userRequestedAbort(wait_time)
-    local Input = Device.input
-    -- We don't let the UI loop tick, so `now` never changes, which is good: it keeps us from
-    -- disturbing the task queue handling.
-    local now = UIManager:getTime()
-    local input_events = Input:waitEvent(now, wait_time and now + wait_time or now)
+    local input_events = self:_pollInput(wait_time)
     if not input_events then
         return false
     end
+    local aborted = false
     for __, ev in ipairs(input_events) do
         -- We'll want to abort on actual single taps only, in case there's extra noise from stuff like a gyro or something...
+        local is_abort = false
         if ev.handler == "onGesture" then
             local args = unpack(ev.args, 1, ev.args.n)
             if args.ges == "tap" then
-                return true
+                is_abort = true
+                aborted = true
+            end
+        end
+        -- Everything that *isn't* our cancel tap would otherwise be swallowed here, and some of it
+        -- matters quite a bit (e.g., a Power press), so stash it for replayDeferredInput.
+        if not is_abort then
+            local queue = self.deferred_input_events
+            if not queue then
+                queue = {}
+                self.deferred_input_events = queue
+            end
+            if #queue < MAX_DEFERRED_INPUT_EVENTS then
+                table.insert(queue, ev)
             end
         end
     end
-    return false
+    return aborted
 end
 
 function NetworkMgr:resetInputState()
     Device.input:resetState()
+end
+
+-- Hand UIManager back the input we had to consume while it wasn't ticking.
+-- NOTE: On nextTick, so it's handled once we're done and the UI is sane again, rather than in the
+--       middle of a connection teardown (that also puts it after resetInputState, by construction).
+function NetworkMgr:replayDeferredInput()
+    local events = self.deferred_input_events
+    self.deferred_input_events = nil
+    if not events or #events == 0 then
+        return
+    end
+    logger.dbg("NetworkMgr: replaying", #events, "input event(s) consumed while connecting")
+    UIManager:nextTick(function()
+        -- Same order as UIManager:handleInput: hooks first, as some plugins (AutoSuspend) rely on
+        -- them to react to the actual event.
+        UIManager.event_hook:execute("InputEvent")
+        for __, ev in ipairs(events) do
+            UIManager:handleInputEvent(ev)
+        end
+    end)
 end
 
 -- Attempt to deal with platforms that don't guarantee isConnected when turnOnWifi returns,
@@ -934,6 +985,7 @@ function NetworkMgr:goOnlineToRun(callback)
 
     -- To make our previous input shenanigans slightly less crazy, reset the whole input state.
     self:resetInputState()
+    self:replayDeferredInput()
 
     -- Close the initial "Connecting..." InfoMessage from turnOnWifiAndWaitForConnection via beforeWifiAction,
     -- or our own "Waiting for network connectivity" one.
@@ -1196,10 +1248,8 @@ function NetworkMgr:getMenuTable(common_settings)
 end
 
 function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
-    -- Discard input queued before we got here (the menu tap, the ConfirmBox tap, ...): our callers
-    -- block the UI loop for seconds, so it would otherwise read as an immediate cancellation below.
     -- NOTE: Reset right away, so the early returns below don't have to care about it.
-    self:userRequestedAbort()
+    self:discardQueuedInput()
     self:resetInputState()
 
     local info = InfoMessage:new{text = _("Scanning for networks…")}
@@ -1360,6 +1410,7 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
 
     if polled_input then
         self:resetInputState()
+        self:replayDeferredInput()
     end
 
     if success then

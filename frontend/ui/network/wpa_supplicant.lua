@@ -135,7 +135,7 @@ function WpaSupplicant:authenticateNetwork(network, deadline)
     UIManager:show(info)
     UIManager:forceRePaint()
     -- Discard input queued before we got here, so it can't read as an instant cancellation.
-    self:userRequestedAbort()
+    self:discardQueuedInput()
     while cnt < max_retry do
         -- We block the UI loop for up to a second per iteration, so poll for a cancel by hand.
         if self:userRequestedAbort() then
@@ -201,6 +201,9 @@ function WpaSupplicant:authenticateNetwork(network, deadline)
     UIManager:close(info)
     UIManager:forceRePaint()
     self:resetInputState()
+    -- NOTE: Also covers being called straight from NetworkSetting's AP list, where there's no
+    --       reconnectOrShowNetworkMenu above us to do it. Harmless when there is (it just no-ops).
+    self:replayDeferredInput()
     if aborted then
         success, msg = false, _("Canceled")
     elseif timed_out or cnt >= max_retry then

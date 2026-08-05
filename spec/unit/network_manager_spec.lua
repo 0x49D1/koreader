@@ -257,8 +257,9 @@ describe("NetworkMgr:reconnectOrShowNetworkMenu", function()
         UIManager.forceRePaint = function() end
         time.now = function() return fake_clock end
 
-        -- No user input, and nothing that touches a real wpa_supplicant socket.
-        function NetworkMgr:userRequestedAbort() return false end
+        -- Stub input at the lowest level (rather than userRequestedAbort itself) so the real
+        -- abort/deferral logic stays under test, without touching the actual evdev.
+        function NetworkMgr:_pollInput() return nil end
         function NetworkMgr:resetInputState() end
         function NetworkMgr:getConfiguredNetworks() return {} end
         function NetworkMgr:getCurrentNetwork() return nil end
@@ -358,12 +359,13 @@ describe("NetworkMgr:reconnectOrShowNetworkMenu", function()
             auth_calls = auth_calls + 1
             return false, "Timed out"
         end
-        -- False for the pre-drain, true afterwards: this also pins that the pre-drain's verdict is
-        -- discarded (it exists to throw away the tap that got us here) rather than read as a cancel.
+        -- Nothing for the pre-drain, a tap afterwards: this also pins that input arriving *before*
+        -- we start is discarded (it's the tap that got us here) rather than read as a cancel.
+        local tap = {handler = "onGesture", args = {n = 1, {ges = "tap"}}}
         local abort_polls = 0
-        function NetworkMgr:userRequestedAbort()
+        function NetworkMgr:_pollInput()
             abort_polls = abort_polls + 1
-            return abort_polls > 1
+            return abort_polls > 1 and {tap} or nil
         end
 
         -- Interactive, so without the abort we'd have popped the AP list up.
@@ -388,12 +390,30 @@ describe("NetworkMgr:reconnectOrShowNetworkMenu", function()
             auth_calls = auth_calls + 1
             return false, "Canceled", true   -- third value: aborted
         end
-        -- Nothing left in the input queue for us to find.
-        function NetworkMgr:userRequestedAbort() return false end
+        -- Nothing left in the input queue for us to find (_pollInput returns nil by default).
 
         assert.is_false(NetworkMgr:reconnectOrShowNetworkMenu(nil, true))
         assert.is.same(1, auth_calls)   -- stopped; did NOT walk on to net2
         assert.is.same(0, obtain_ip_calls)
+    end)
+
+    it("stashes non-tap input for replay instead of swallowing it", function()
+        -- We consume the input queue while UIManager isn't ticking, so anything that isn't our
+        -- cancel tap (a Power press, a page turn) has to be handed back afterwards.
+        local power = {handler = "onKeyPress", args = {n = 0}}
+        local swipe = {handler = "onGesture", args = {n = 1, {ges = "swipe"}}}
+        function NetworkMgr:_pollInput() return {power, swipe} end
+
+        assert.is_false(NetworkMgr:userRequestedAbort())
+        assert.is.same(2, #NetworkMgr.deferred_input_events)
+
+        -- ...but the tap that cancelled us is consumed, not replayed.
+        local tap = {handler = "onGesture", args = {n = 1, {ges = "tap"}}}
+        NetworkMgr.deferred_input_events = nil
+        function NetworkMgr:_pollInput() return {tap} end
+
+        assert.is_true(NetworkMgr:userRequestedAbort())
+        assert.is_nil(NetworkMgr.deferred_input_events)
     end)
 
     it("does not fire the cancel callback when connectivityCheck succeeds", function()
