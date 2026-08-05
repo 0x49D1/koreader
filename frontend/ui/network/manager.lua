@@ -52,6 +52,8 @@ local NetworkMgr = {
     pending_connection = false,
     -- Monotonic timestamp of when pending_connection was raised, so a leaked flag can expire.
     pending_connection_since = nil,
+    -- The InfoMessage a scheduled connectivity check is responsible for, if any.
+    pending_connectivity_widget = nil,
     -- Input events consumed while we were blocking the UI loop, pending replay.
     deferred_input_events = nil,
     _before_action_tripped = nil,
@@ -133,11 +135,13 @@ function NetworkMgr:_pollInput(wait_time)
     return Device.input:waitEvent(now, wait_time and now + wait_time or now)
 end
 
--- Drain and *drop* whatever input is already queued (the menu tap, the ConfirmBox tap, ...).
--- Our callers block the UI loop for seconds before they start polling, so that input would
--- otherwise be sitting there waiting for us and read as an immediate cancellation.
-function NetworkMgr:discardQueuedInput()
-    self:_pollInput()
+-- Drop the taps that are already queued (the menu tap, the ConfirmBox tap, ...): our callers block
+-- the UI loop for seconds before they start polling, so those would otherwise be sitting there
+-- waiting for us and read as an immediate cancellation.
+-- NOTE: Everything *else* is still stashed for replay, as swallowing e.g. a SleepCoverClosed here
+--       would leave power management in an inconsistent state.
+function NetworkMgr:discardQueuedTaps()
+    self:userRequestedAbort()
 end
 
 -- Check whether the user asked us to give up on a connection attempt that's blocking the UI loop.
@@ -161,9 +165,12 @@ function NetworkMgr:userRequestedAbort(wait_time)
                 aborted = true
             end
         end
-        -- Everything that *isn't* our cancel tap would otherwise be swallowed here, and some of it
-        -- matters quite a bit (e.g., a Power press), so stash it for replayDeferredInput.
-        if not is_abort then
+        -- Non-gesture events (the "Suspend"/"SleepCoverClosed"/"Charging" PM events, key presses)
+        -- would otherwise be swallowed here, and some of them matter quite a bit, so stash them.
+        -- NOTE: Gestures are deliberately *not* replayed: by the time we get to it their coordinates
+        --       and timestamps are stale and the widget stack has moved on, so re-dispatching them
+        --       does surprising things (a stale swipe paging the AP list, a stale pan selecting text).
+        if not is_abort and ev.handler ~= "onGesture" then
             local queue = self.deferred_input_events
             if not queue then
                 queue = {}
@@ -269,6 +276,7 @@ function NetworkMgr:connectivityCheck(iter, callback, widget)
             end
         end
         self.pending_connectivity_check = false
+        self.pending_connectivity_widget = nil
         -- We're done, so we can stop blocking concurrent connection attempts
         self:clearPendingConnection()
     else
@@ -278,11 +286,18 @@ end
 
 function NetworkMgr:scheduleConnectivityCheck(callback, widget)
     self.pending_connectivity_check = true
+    -- Keep our own reference: unscheduling drops the task *and* its arguments, and we still have to
+    -- deal with the widget in that case, c.f., unscheduleConnectivityCheck.
+    self.pending_connectivity_widget = widget
     UIManager:scheduleIn(0.25, self.connectivityCheck, self, 1, callback, widget)
 end
 
 function NetworkMgr:unscheduleConnectivityCheck()
     UIManager:unschedule(self.connectivityCheck)
+    -- Don't leave the check's "tap to cancel" InfoMessage orphaned on screen: it has no timeout, and
+    -- its callback would abort whatever connection happens to exist by the time it's tapped.
+    closeQuietly(self.pending_connectivity_widget)
+    self.pending_connectivity_widget = nil
     self.pending_connectivity_check = false
 end
 
@@ -686,6 +701,14 @@ function NetworkMgr:turnOnWifiAndWaitForConnection(callback)
         -- NOTE: The connectivity check is scheduled, so the UI loop *is* live here, which means a
         --       plain dismiss_callback is enough to abort instead of waiting out the full 45s.
         dismiss_callback = function()
+            -- Input can still reach us *after* the attempt succeeded (a replayed key press, or a tap
+            -- queued during one of the phases we can't poll, e.g. obtainIP's dhcpcd), and InfoMessage
+            -- fires this on any close, so make sure we never tear down a working connection.
+            self:queryNetworkState()
+            if self.is_connected then
+                logger.dbg("NetworkMgr: ignoring a dismissal, we're already connected")
+                return
+            end
             logger.info("NetworkMgr: connection attempt cancelled by user")
             self:_abortWifiConnection()
         end,
@@ -1248,9 +1271,10 @@ function NetworkMgr:getMenuTable(common_settings)
 end
 
 function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
-    -- NOTE: Reset right away, so the early returns below don't have to care about it.
-    self:discardQueuedInput()
+    -- NOTE: Reset *first*: it clears pending gesture timeouts, which would otherwise send our
+    --       zero-timeout poll down Input:waitEvent's timer_callbacks path and spin there.
     self:resetInputState()
+    self:discardQueuedTaps()
 
     local info = InfoMessage:new{text = _("Scanning for networks…")}
     UIManager:show(info)
@@ -1372,8 +1396,9 @@ function NetworkMgr:reconnectOrShowNetworkMenu(complete_callback, interactive)
         local iter = has_preferred_networks and 0 or 60
         -- We wait 15s at most (like the restore-wifi-async script), or just a short grace period if
         -- the scans came up empty, since there's much less reason to expect a late association.
+        -- NOTE: An empty scan *without* preferred networks already returned above.
         if scan_was_empty then
-            iter = has_preferred_networks and (60 - SCAN_EMPTY_GRACE_ITER) or 60
+            iter = 60 - SCAN_EMPTY_GRACE_ITER
         end
         -- Bound by the shared wall-clock budget, but never let the authentication phase starve this
         -- wait entirely: it's where slow-but-successful associations used to land.

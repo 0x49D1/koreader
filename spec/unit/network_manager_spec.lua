@@ -151,11 +151,15 @@ end)
 
 describe("NetworkMgr pending_connection lifecycle", function()
     local NetworkMgr, time
+    local real_init_nm, real_has_wifi_restore
 
     setup(function()
         require("commonrequire")
         time = require("ui/time")
         local Device = require("device")
+        -- Capture, don't assume: Device is a process-wide singleton shared with every other spec.
+        real_init_nm = Device.initNetworkManager
+        real_has_wifi_restore = Device.hasWifiRestore
         function Device:initNetworkManager(mgr)
             function mgr:turnOnWifi() end
             function mgr:turnOffWifi() end
@@ -204,10 +208,123 @@ describe("NetworkMgr pending_connection lifecycle", function()
         assert.is_nil(NetworkMgr.pending_connection_since)
     end)
 
+    it("does not expire the flag while a connectivity check is still ticking", function()
+        -- A ticking check proves the attempt is alive, however old the flag is; expiring it here
+        -- would re-allow the concurrent attempt the flag exists to prevent.
+        NetworkMgr:raisePendingConnection()
+        NetworkMgr.pending_connection_since = time.now() - time.s(120)
+        NetworkMgr.pending_connectivity_check = true
+        assert.is_true(NetworkMgr:hasLivePendingConnection())
+        assert.is_true(NetworkMgr.pending_connection)
+        NetworkMgr.pending_connectivity_check = false
+    end)
+
     teardown(function()
         local Device = require("device")
-        function Device:initNetworkManager() end
+        Device.initNetworkManager = real_init_nm
+        Device.hasWifiRestore = real_has_wifi_restore
+        package.loaded["ui/network/manager"] = nil
+    end)
+end)
+
+describe("NetworkMgr input deferral", function()
+    local NetworkMgr, UIManager
+    local real_init_nm, real_has_wifi_restore, real_next_tick, real_handle_input
+    local dispatched
+
+    local function gesture(ges) return {handler = "onGesture", args = {n = 1, {ges = ges}}} end
+    local function key(name) return {handler = "onKeyPress", args = {n = 1, name}} end
+
+    setup(function()
+        require("commonrequire")
+        UIManager = require("ui/uimanager")
+        local Device = require("device")
+        real_init_nm = Device.initNetworkManager
+        real_has_wifi_restore = Device.hasWifiRestore
+        real_next_tick, real_handle_input = UIManager.nextTick, UIManager.handleInputEvent
+        function Device:initNetworkManager(mgr)
+            function mgr:turnOnWifi() end
+            function mgr:turnOffWifi() end
+            function mgr:obtainIP() end
+            function mgr:releaseIP() end
+            function mgr:restoreWifiAsync() end
+        end
         function Device:hasWifiRestore() return false end
+    end)
+
+    before_each(function()
+        package.loaded["ui/network/manager"] = nil
+        G_reader_settings:saveSetting("wifi_was_on", false)
+        NetworkMgr = require("ui/network/manager")
+        dispatched = {}
+        -- Run the replay closure inline so we can assert on it, and capture the dispatch order.
+        UIManager.nextTick = function(_self, action) action() end
+        UIManager.handleInputEvent = function(_self, ev) table.insert(dispatched, ev) end
+    end)
+
+    after_each(function()
+        UIManager.nextTick, UIManager.handleInputEvent = real_next_tick, real_handle_input
+        UIManager:quit()
+        package.loaded["ui/network/manager"] = nil
+    end)
+
+    it("stashes non-gesture input and drops the cancel tap", function()
+        function NetworkMgr:_pollInput() return {key("Power"), gesture("tap")} end
+        assert.is_true(NetworkMgr:userRequestedAbort())
+        assert.is.same(1, #NetworkMgr.deferred_input_events)
+        assert.is.same("onKeyPress", NetworkMgr.deferred_input_events[1].handler)
+    end)
+
+    it("drops stale gestures rather than replaying them", function()
+        -- Their coordinates and timestamps are stale by replay time, and the widget stack has moved.
+        function NetworkMgr:_pollInput() return {gesture("swipe"), gesture("hold")} end
+        assert.is_false(NetworkMgr:userRequestedAbort())
+        assert.is_nil(NetworkMgr.deferred_input_events)
+    end)
+
+    it("replays stashed events in arrival order, then clears the stash", function()
+        function NetworkMgr:_pollInput() return {key("Power"), key("Home")} end
+        NetworkMgr:userRequestedAbort()
+        NetworkMgr:replayDeferredInput()
+
+        assert.is.same(2, #dispatched)
+        assert.is.same("Power", dispatched[1].args[1])
+        assert.is.same("Home", dispatched[2].args[1])
+        assert.is_nil(NetworkMgr.deferred_input_events)
+    end)
+
+    it("replays nothing when nothing was stashed", function()
+        NetworkMgr:replayDeferredInput()
+        assert.is.same(0, #dispatched)
+    end)
+
+    it("bounds how much it is willing to stash", function()
+        local batch = {}
+        for i = 1, 40 do
+            batch[i] = key("Key" .. i)
+        end
+        function NetworkMgr:_pollInput() return batch end
+        NetworkMgr:userRequestedAbort()
+        -- MAX_DEFERRED_INPUT_EVENTS: replaying an unbounded backlog would be worse than dropping it.
+        assert.is.same(32, #NetworkMgr.deferred_input_events)
+    end)
+
+    it("keeps an existing stash when dropping queued taps", function()
+        -- discardQueuedTaps runs once per candidate AP, so it must not wipe what earlier polls
+        -- stashed, or a Power press would be lost partway through the walk.
+        function NetworkMgr:_pollInput() return {key("Power")} end
+        NetworkMgr:userRequestedAbort()
+        assert.is.same(1, #NetworkMgr.deferred_input_events)
+
+        function NetworkMgr:_pollInput() return {gesture("tap")} end
+        NetworkMgr:discardQueuedTaps()
+        assert.is.same(1, #NetworkMgr.deferred_input_events)
+    end)
+
+    teardown(function()
+        local Device = require("device")
+        Device.initNetworkManager = real_init_nm
+        Device.hasWifiRestore = real_has_wifi_restore
         package.loaded["ui/network/manager"] = nil
     end)
 end)
@@ -397,23 +514,26 @@ describe("NetworkMgr:reconnectOrShowNetworkMenu", function()
         assert.is.same(0, obtain_ip_calls)
     end)
 
-    it("stashes non-tap input for replay instead of swallowing it", function()
-        -- We consume the input queue while UIManager isn't ticking, so anything that isn't our
-        -- cancel tap (a Power press, a page turn) has to be handed back afterwards.
-        local power = {handler = "onKeyPress", args = {n = 0}}
-        local swipe = {handler = "onGesture", args = {n = 1, {ges = "swipe"}}}
-        function NetworkMgr:_pollInput() return {power, swipe} end
+    it("does not bail on an empty scan when there are configured networks", function()
+        -- Both scans can come up empty simply because the interface wasn't up yet, so saved networks
+        -- still get a (shortened) grace period rather than an immediate "no networks" verdict.
+        function NetworkMgr:getNetworkList() return {} end
+        function NetworkMgr:getConfiguredNetworks() return {{ssid = "HomeNet"}} end
+        function NetworkMgr:authenticateNetwork()
+            auth_calls = auth_calls + 1
+            return false, "should not be reached"
+        end
+        -- wpa_supplicant associates late, on the 3rd poll of the grace wait.
+        local polls = 0
+        function NetworkMgr:getCurrentNetwork()
+            polls = polls + 1
+            return polls >= 3 and {ssid = "HomeNet"} or nil
+        end
 
-        assert.is_false(NetworkMgr:userRequestedAbort())
-        assert.is.same(2, #NetworkMgr.deferred_input_events)
-
-        -- ...but the tap that cancelled us is consumed, not replayed.
-        local tap = {handler = "onGesture", args = {n = 1, {ges = "tap"}}}
-        NetworkMgr.deferred_input_events = nil
-        function NetworkMgr:_pollInput() return {tap} end
-
-        assert.is_true(NetworkMgr:userRequestedAbort())
-        assert.is_nil(NetworkMgr.deferred_input_events)
+        assert.is_true(NetworkMgr:reconnectOrShowNetworkMenu(nil, false))
+        assert.is.same(0, auth_calls)   -- nothing in the list to authenticate against
+        assert.is.same(1, obtain_ip_calls)
+        assert.is_false(wasShown("No Wi-Fi networks found."))
     end)
 
     it("does not fire the cancel callback when connectivityCheck succeeds", function()

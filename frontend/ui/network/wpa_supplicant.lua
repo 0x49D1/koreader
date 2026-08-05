@@ -134,8 +134,10 @@ function WpaSupplicant:authenticateNetwork(network, deadline)
     local timed_out = false
     UIManager:show(info)
     UIManager:forceRePaint()
-    -- Discard input queued before we got here, so it can't read as an instant cancellation.
-    self:discardQueuedInput()
+    -- Drop taps queued before we got here, so they can't read as an instant cancellation.
+    -- NOTE: Reset first, c.f., the same dance in NetworkMgr:reconnectOrShowNetworkMenu.
+    self:resetInputState()
+    self:discardQueuedTaps()
     while cnt < max_retry do
         -- We block the UI loop for up to a second per iteration, so poll for a cancel by hand.
         if self:userRequestedAbort() then
